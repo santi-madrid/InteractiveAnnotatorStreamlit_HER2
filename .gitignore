@@ -23,8 +23,5 @@ __pycache__/
 # Ignore log files
 *.log
 
-<<<<<<< HEAD
-"node_modules/"
-=======
-"node_modules/"
->>>>>>> 4f06052e89e59bb62db5da7127e8002e93673562
+*node_modules/
+*/build/

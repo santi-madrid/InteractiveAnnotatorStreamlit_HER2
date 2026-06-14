@@ -1,5 +1,6 @@
-import React, { useEffect } from "react"
-import { Layer, Stage, Image } from 'react-konva';
+
+import React, { useEffect, useState } from "react"
+import { Layer, Stage, Image, Rect } from 'react-konva';
 import Point from './Point'
 import Konva from 'konva';
 
@@ -35,7 +36,17 @@ const PointCanvas = (props: PointCanvasProps) => {
     strokeWidth,
     zoom
   }: PointCanvasProps = props
-  
+
+  // Factor para convertir entre coordenadas de imagen y coordenadas de pantalla.
+  const factor = scale * zoom
+
+  // Modos de modificación masiva por zona (arrastrar para seleccionar un área).
+  const isAreaMode = mode === 'AreaDel' || mode === 'AreaLabel'
+
+  // Punto inicial del arrastre (en coordenadas de imagen) y rectángulo en curso.
+  const [selStart, setSelStart] = useState<{ x: number, y: number } | null>(null)
+  const [selRect, setSelRect] = useState<{ x: number, y: number, width: number, height: number } | null>(null)
+
   const checkDeselect = (e: any) => {
     if (!(e.target instanceof Konva.Circle)) {
       if (selectedId === null && mode === 'Transform') {
@@ -43,8 +54,8 @@ const PointCanvas = (props: PointCanvasProps) => {
         const points = pointsInfo.slice();
         const new_id = Date.now().toString()
         points.push({
-          x: pointer.x / (scale*zoom),
-          y: pointer.y / (scale*zoom),
+          x: pointer.x / factor,
+          y: pointer.y / factor,
           label: label,
           stroke: color_map[label],
           id: new_id
@@ -56,6 +67,60 @@ const PointCanvas = (props: PointCanvasProps) => {
       }
     }
   };
+
+  const getPointerImageCoords = (e: any) => {
+    const pointer = e.target.getStage().getPointerPosition()
+    return { x: pointer.x / factor, y: pointer.y / factor }
+  }
+
+  const handleMouseDown = (e: any) => {
+    if (isAreaMode) {
+      const { x, y } = getPointerImageCoords(e)
+      setSelStart({ x, y })
+      setSelRect({ x, y, width: 0, height: 0 })
+      return
+    }
+    checkDeselect(e)
+  }
+
+  const handleMouseMove = (e: any) => {
+    if (!isAreaMode || selStart === null) return
+    const { x, y } = getPointerImageCoords(e)
+    setSelRect({
+      x: Math.min(selStart.x, x),
+      y: Math.min(selStart.y, y),
+      width: Math.abs(x - selStart.x),
+      height: Math.abs(y - selStart.y)
+    })
+  }
+
+  const handleMouseUp = (e: any) => {
+    if (!isAreaMode || selRect === null) {
+      setSelStart(null)
+      setSelRect(null)
+      return
+    }
+
+    const { x, y, width, height } = selRect
+
+    // Solo aplicamos la acción si el área tiene tamaño real (evita clics sueltos).
+    if (width > 1 && height > 1) {
+      const isInside = (p: any) =>
+        p.x >= x && p.x <= x + width && p.y >= y && p.y <= y + height
+
+      const points = pointsInfo.slice()
+      if (mode === 'AreaDel') {
+        setPointsInfo(points.filter((p: any) => !isInside(p)))
+      } else if (mode === 'AreaLabel') {
+        setPointsInfo(points.map((p: any) =>
+          isInside(p) ? { ...p, label: label, stroke: color_map[label] } : p
+        ))
+      }
+    }
+
+    setSelStart(null)
+    setSelRect(null)
+  }
 
   useEffect(() => {
     const points = pointsInfo.slice();
@@ -75,13 +140,15 @@ const PointCanvas = (props: PointCanvasProps) => {
 
   return (
     <div>
-      <Stage 
-        width={image_size[0] * (scale*zoom)}
-        height={image_size[1] * (scale*zoom)}
-        onMouseDown={checkDeselect}
+      <Stage
+        width={image_size[0] * factor}
+        height={image_size[1] * factor}
+        onMouseDown={handleMouseDown}
+        onMouseMove={handleMouseMove}
+        onMouseUp={handleMouseUp}
       >
         <Layer>
-          <Image image={image} scaleX={(scale*zoom)} scaleY={(scale*zoom)} />
+          <Image image={image} scaleX={factor} scaleY={factor} />
         </Layer>
         <Layer>
           {pointsInfo.map((point, i) => {
@@ -89,7 +156,7 @@ const PointCanvas = (props: PointCanvasProps) => {
               <Point
                 key={i}
                 rectProps={point}
-                scale={(scale*zoom)}
+                scale={factor}
                 strokeWidth={strokeWidth}
                 isSelected={mode === 'Transform' && point.id === selectedId}
                 onClick={() => {
@@ -116,6 +183,20 @@ const PointCanvas = (props: PointCanvasProps) => {
             );
           })}
         </Layer>
+        {selRect !== null && (
+          <Layer listening={false}>
+            <Rect
+              x={selRect.x * factor}
+              y={selRect.y * factor}
+              width={selRect.width * factor}
+              height={selRect.height * factor}
+              fill={mode === 'AreaDel' ? 'rgba(255,0,0,0.15)' : 'rgba(0,160,255,0.15)'}
+              stroke={mode === 'AreaDel' ? 'rgba(255,0,0,0.9)' : 'rgba(0,160,255,0.9)'}
+              strokeWidth={1}
+              dash={[6, 4]}
+            />
+          </Layer>
+        )}
       </Stage>
     </div>
   );

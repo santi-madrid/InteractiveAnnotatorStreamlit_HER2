@@ -2,13 +2,12 @@ import streamlit as st
 from streamlit_image_annotation import pointdet
 import io
 import csv
-from PIL import Image
 from PIL import Image, ImageDraw
-import numpy as np
 import pandas as pd
 import os
 from pathlib import Path
 import glob
+import json
 
 # Folders
 MODULE_DIR = Path(__file__).parent.absolute()
@@ -24,17 +23,25 @@ IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 ANN_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
-# Define label list
-label_list = ['Completa 3+', 'Completa 2+', 'Completa 1+', 'Incompleta 2+', 'Incompleta 1+', 'Ausente']
+# Reemplazar la lista anterior por la del JSON
+label_list = ['No_tincion', 'Baja_incompleta', 'Moderada_completa', 'Alta_completa']
+
+# Ajustar colores (ejemplo sugerido, podés cambiarlos)
 label_colors = {
-    0: (255, 0, 0),       # Red
-    1: (255, 165, 0),     # Orange
-    2: (255, 255, 0),     # Yellow
-    3: (0, 128, 0),       # Green
-    4: (0, 0, 255),       # Blue
-    5: (128, 128, 128)    # Gray
+    0: (128, 128, 128),  # Gris
+    1: (0, 0, 255),      # Azul
+    2: (255, 165, 0),    # Naranja
+    3: (255, 0, 0)       # Rojo
 }
-actions = ['Agregar', 'Borrar']
+actions = ['Agregar', 'Borrar', 'Borrar por Área', 'Reclasificar por Área']
+
+# Mapeo de cada acción de la UI al "mode" que entiende el componente de React
+ACTION_MODES = {
+    'Agregar': 'Transform',
+    'Borrar': 'Del',
+    'Borrar por Área': 'AreaDel',
+    'Reclasificar por Área': 'AreaLabel',
+}
 
 def init_session(session_state):
     session_state.update({
@@ -44,8 +51,66 @@ def init_session(session_state):
         'labels': [],
         'csv_data': b"",  # Inicializar como bytes vacíos
         'report_data': b"",
-        'ann_image': b""
+        'ann_image': b"",
+        'json_loaded': False
     })
+
+
+def load_annotations_from_json(json_file):
+    data = json.load(json_file)
+    coords = data.get("result", {}).get("resultado", {}).get("coordinates", [])
+    
+    all_points = set()
+    all_labels = {}
+    
+    for item in coords:
+        x, y = int(item["x"]), int(item["y"])
+        label_str = item.get("label", "")
+        
+        # Mapear el string del JSON al ID de tu label_list
+        if label_str in label_list:
+            label_id = label_list.index(label_str)
+        else:
+            label_id = 0 # Valor por defecto si hay una clase no reconocida
+            
+        point_tuple = (x, y)
+        all_points.add(point_tuple)
+        all_labels[point_tuple] = label_id
+        
+    return all_points, all_labels
+
+def get_image():
+    image = None     
+    image_file_name = None
+    img_path = None
+    uploaded_json = None # <- Retorno seguro
+
+    col1, col2 = st.columns(2)
+    with col1:
+        uploaded_img = st.file_uploader("Subir imagen WSI/Parche", type=["jpg", "jpeg", "png"])
+    with col2:
+        uploaded_json = st.file_uploader("Subir Coordenadas (JSON)", type=["json"])
+
+    if uploaded_img is not None:
+        image_file_name = uploaded_img.name
+        image = Image.open(uploaded_img)
+        img_path = f"{IMAGE_DIR}/{image_file_name}"
+    else: 
+        latest_image = check_latest_session_log()
+        result = check_files(latest_image, IMAGE_DIR)
+
+        if result:
+            image_file_name = latest_image
+            image_path = f"{IMAGE_DIR}/{latest_image}"
+            if os.path.exists(image_path):
+                image = Image.open(image_path)
+                img_path = image_path
+            else:
+                st.error(f"Error: File '{image_path}' not found.")
+        else:
+            st.error("No image found in the latest session log.")
+
+    return image, image_file_name, img_path, uploaded_json
 
 def update_patch_data(session_state, all_points, all_labels):
 
@@ -88,21 +153,25 @@ def update_results(session_state, all_points, all_labels, file_name):
     if total == 0:
         total = -1
 
+    # Generamos las líneas del reporte dinámicamente
+    lineas_clases = []
+    for label in label_list:
+        cantidad = class_counts[label]
+        porcentaje = 100 * cantidad / total if total > 0 else 0
+        lineas_clases.append(f"        {label}: | {cantidad} | {porcentaje:.1f}% |")
+    
+    detalle_clases = "\n".join(lineas_clases)
+
     report_content = f"""
     Reporte de anotación
     ==================
     Nombre de la imagen: {file_name}
     Fecha y hora: {pd.Timestamp.now(tz='America/Sao_Paulo').strftime('%Y-%m-%d %H:%M:%S')}
     
-    Cantidad total de elementos: {total}
+    Cantidad total de elementos: {total if total > 0 else 0}
     
     Número de elementos por clase:
-        {label_list[0]}: | {class_counts[label_list[0]]} | {100 * class_counts[label_list[0]] / total:.1f}% |
-        {label_list[1]}: | {class_counts[label_list[1]]} | {100 * class_counts[label_list[1]] / total:.1f}% |
-        {label_list[2]}: | {class_counts[label_list[2]]} | {100 * class_counts[label_list[2]] / total:.1f}% |
-        {label_list[3]}: | {class_counts[label_list[3]]} | {100 * class_counts[label_list[3]] / total:.1f}% |
-        {label_list[4]}: | {class_counts[label_list[4]]} | {100 * class_counts[label_list[4]] / total:.1f}% |
-        {label_list[5]}: | {class_counts[label_list[5]]} | {100 * class_counts[label_list[5]] / total:.1f}% |
+    {detalle_clases}
     """
 
     # Create file-like object to download the report
@@ -136,9 +205,10 @@ def update_annotations(new_labels, all_points, all_labels, session_state):
 
         point_tuple = (x, y)
 
-        if point_tuple not in all_points:
-            all_points.add(point_tuple)
-            all_labels[point_tuple] = label_id  # Store the label for this point
+        # Agregamos el punto si es nuevo y, en cualquier caso, actualizamos su
+        # label para soportar la reclasificación masiva por zona.
+        all_points.add(point_tuple)
+        all_labels[point_tuple] = label_id  # Store/refresh the label for this point
 
     # Remove points
     removed_points = []
@@ -208,6 +278,26 @@ def update_ann_image(session_state, all_points, all_labels, image):
     # Store the annotated image
     session_state['ann_image'] = image_buffer
 
+def generate_json_export(all_points, all_labels):
+    coords = []
+    for point in all_points:
+        x, y = point
+        label_str = label_list[all_labels[point]]
+        coords.append({
+            "x": x,
+            "y": y,
+            "label": label_str
+        })
+        
+    json_salida = {
+        "status": "validado",
+        "result": {
+            "resultado": {
+                "coordinates": coords
+            }
+        }
+    }
+    return json.dumps(json_salida, indent=4).encode('utf-8')
 
 def recover_session(session_state, all_points, all_labels, image, file_name):
 
@@ -299,60 +389,36 @@ def read_results_from_csv(csv_filename):
     except Exception as e:
         print(f"Error reading the file: {e}")
     
-    return all_points, all_labels
-
-
-def get_image():
-
-    image = None     
-    image_file_name = None
-    img_path = None
-
-    # Image upload
-    uploaded_file = st.file_uploader("Subir imagen ", type=["jpg", "jpeg", "png"])
-
-    if uploaded_file is not None:
-        image_file_name = uploaded_file.name
-        image = Image.open(uploaded_file)
-        img_path = f"{IMAGE_DIR}/{image_file_name}"
-
-    # No image was uploaded - We use the latest one from a previous session
-    else: 
-        # Check latest image
-        latest_image = check_latest_session_log()
-        result = check_files(latest_image, IMAGE_DIR)
-
-        if result:
-            # Recover the latest image
-            image_file_name = latest_image
-            image_path = f"{IMAGE_DIR}/{latest_image}"
-            if os.path.exists(image_path):
-                image = Image.open(image_path)
-                img_path = image_path
-            else:
-                st.error(f"Error: File '{image_path}' not found.")
-        else:
-            st.error("No image found in the latest session log.")
-
-    return image, image_file_name, img_path    
+    return all_points, all_labels  
 
 
 def handle_new_image(session_state, image, image_file_name, img_path):
-
     # We update the name of the current image
     session_state['image_file_name'] = image_file_name
+    
+    # IMPORTANTE: Avisamos que para esta nueva imagen aún no se cargó un JSON
+    session_state['json_loaded'] = False 
 
     # We check if the image was previously annotated
     result = check_files(image_file_name, IMAGE_DIR)
 
-    if result: # Recover previous annotations
+    if result: # Image already saved — try to recover CSV annotations
         base_name = os.path.splitext(image_file_name)[0]
         csv_file_name = f"{ANN_DIR}/{base_name}.csv"
-        all_points, all_labels = read_results_from_csv(csv_file_name)
-        recover_session(session_state, all_points, all_labels, image, base_name)
+        if os.path.exists(csv_file_name):
+            all_points, all_labels = read_results_from_csv(csv_file_name)
+            recover_session(session_state, all_points, all_labels, image, base_name)
+        else:
+            # Image exists but no CSV yet (first annotation via JSON upload).
+            init_session(session_state)
 
     else: # We store a backup of the image
         Path(img_path).parent.mkdir(parents=True, exist_ok=True)
+        
+        # Convertir a RGB si la imagen tiene canal alfa (RGBA) o paleta (P)
+        if image.mode in ("RGBA", "P"):
+            image = image.convert("RGB")
+            
         image.save(img_path)
         init_session(session_state)
 
@@ -388,7 +454,7 @@ def image_ann(session_state):
                 col2.markdown(f"<span style='color:rgb{color}'>{label}</span>", unsafe_allow_html=True)
 
 
-    image, image_file_name, img_path = get_image()
+    image, image_file_name, img_path, uploaded_json = get_image()
 
     if image_file_name is not None:
 
@@ -397,16 +463,22 @@ def image_ann(session_state):
             delete_previous_files()
             handle_new_image(session_state, image, image_file_name, img_path)
 
+        # Cargamos las inferencias del JSON una sola vez por imagen. handle_new_image
+        # ya preparó el lienzo, así que ahora volcamos los puntos al session_state.
+        if uploaded_json is not None and not session_state.get('json_loaded', False):
+            all_points, all_labels = load_annotations_from_json(uploaded_json)
+            base_name = os.path.splitext(image_file_name)[0]
+            recover_session(session_state, all_points, all_labels, image, base_name)
+            session_state['json_loaded'] = True
+            st.rerun()  # Redibujamos de inmediato para que los puntos aparezcan
+
         try:
             all_points = session_state['all_points']
             all_labels = session_state['all_labels']
 
-            # Translate the selected action
+            # Translate the selected action into the React component mode
             action = session_state['action']
-            if action == actions[1]:
-                mode = 'Del'
-            else:
-                mode = 'Transform'
+            mode = ACTION_MODES.get(action, 'Transform')
 
 
         # User got disconnected - We recover the previous session
@@ -420,7 +492,13 @@ def image_ann(session_state):
 
 
         update_patch_data(session_state, all_points, all_labels)
-                    
+
+        # Cuando el JSON acaba de cargarse usamos una key distinta para forzar el
+        # re-montaje del iframe de React. Esto hace que useState() se reinicialice
+        # con los puntos correctos; sin este cambio de key el componente mantiene
+        # su estado vacío anterior y no muestra los puntos del JSON.
+        component_key = f"{img_path}__json" if session_state.get('json_loaded', False) else img_path
+
         # Use pointdet to annotate the image
         new_labels = pointdet(
             image_path=img_path,
@@ -430,7 +508,7 @@ def image_ann(session_state):
             width=image.size[0],
             height=image.size[1],
             use_space=True,
-            key=img_path,
+            key=component_key,
             mode=mode,
             label=session_state['label'],
             point_width=5,
@@ -456,7 +534,17 @@ def image_ann(session_state):
         st.sidebar.header("Resultados")
         with st.sidebar:
             image_name = os.path.splitext(session_state['image_file_name'])[0]
-            # **1st Download Button** - CSV Annotations
+            
+            json_data = generate_json_export(session_state['all_points'], session_state['all_labels'])
+            st.download_button(
+                label="Descargar JSON Corregido",
+                data=json_data,
+                file_name=f"{image_name}_corrected.json",
+                mime="application/json",
+                type="primary"
+            )
+            
+            # **Download Button** - CSV Annotations
             st.download_button(
                 label="Descargar anotaciones (CSV)",
                 data=session_state['csv_data'],
